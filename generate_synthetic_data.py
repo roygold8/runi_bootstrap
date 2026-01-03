@@ -1,12 +1,12 @@
 """
-Synthetic Phone Sensor Data Generator
-=====================================
+Synthetic Activity Sequence Generator
+======================================
 
-Generate synthetic phone sensor data for multiple students over multiple days.
+Generate synthetic activity sequences for multiple students over multiple days.
 Used to train ML models for detecting problematic internet usage patterns.
 
 Output:
-  - sensor_data.csv: Raw sensor readings with PERSON_ID, DAY, timestamps, features
+  - sensor_data.csv: Activity sequences with PERSON_ID, DAY, timestamps, Activity
   - labels.csv: Person-level labels (PERSON_ID, PERSONA, LABEL)
 
 Author: Generated for research purposes
@@ -25,16 +25,12 @@ import os
 # Main settings - adjust these to control generation
 N_PEOPLE = 10                                           # Number of students to generate
 N_DAYS = 7                                              # Days per student
-INPUT_PATH = "/Users/roygoldfarb/Downloads/train.csv"   # Source sensor data
-OUTPUT_SENSOR_PATH = "sensor_data.parquet"              # Output: raw sensor data
-OUTPUT_LABELS_PATH = "labels.parquet"                   # Output: person labels
+OUTPUT_SENSOR_PATH = "sensor_data.csv"                  # Output: activity sequences
+OUTPUT_LABELS_PATH = "labels.csv"                       # Output: person labels
 
 # Timing parameters
 WINDOW_SECONDS = 2.56                                   # Sensor reading interval (seconds)
 N_ROWS_PER_DAY = int((24 * 60 * 60) / WINDOW_SECONDS)   # ~33,750 rows per day
-
-# Noise injection (adds realism to sampled data)
-NOISE_FACTOR = 0.01                                     # 1% of feature std deviation
 
 # Segment lengths for contiguous activity blocks
 SEGMENT_MIN_SEC = 120                                   # Minimum segment: 2 minutes
@@ -239,25 +235,6 @@ DAY_TYPE_BLOCKS = {
     "computer": COMPUTER_DAY_BLOCKS,
 }
 
-# ============================================================================
-# LOAD SOURCE DATA
-# ============================================================================
-print("Loading source data...")
-df = pd.read_csv(INPUT_PATH)
-label_col = df.columns[-1]
-
-# Identify numeric columns for noise injection
-numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-if "subject" in numeric_cols:
-    numeric_cols.remove("subject")
-stds = df[numeric_cols].std()
-
-# Build label-to-indices mapping for fast sampling
-labels_in_data = sorted(df[label_col].unique().tolist())
-label_to_idx = {lab: df.index[df[label_col] == lab].to_numpy() for lab in labels_in_data}
-
-print(f"  Loaded {len(df)} rows with {len(labels_in_data)} activity types")
-print(f"  Activities: {labels_in_data}")
 
 # ============================================================================
 # HELPER FUNCTIONS
@@ -332,57 +309,32 @@ def generate_day_labels(day_start, blocks):
 
 def generate_day_data(person_id, day_num, day_type, day_start):
     """
-    Generate one full day of sensor data for a person.
-    Returns DataFrame with all columns.
+    Generate one full day of activity data for a person.
+    Returns DataFrame with: PERSON_ID, DAY, TIMESTAMP, TIME_OF_DAY, Activity
     """
     blocks = DAY_TYPE_BLOCKS[day_type]
-    
+
     # Generate timestamps
-    timestamps = [day_start + timedelta(seconds=i * WINDOW_SECONDS) 
+    timestamps = [day_start + timedelta(seconds=i * WINDOW_SECONDS)
                   for i in range(N_ROWS_PER_DAY)]
     time_of_day = [ts.time().strftime("%H:%M:%S") for ts in timestamps]
-    
+
     # Generate activity labels
     activity_labels = generate_day_labels(day_start, blocks)
-    
+
     # Check for unassigned labels
     if np.any(pd.isna(activity_labels)):
         raise RuntimeError(f"Some labels unassigned for person {person_id}, day {day_num}")
-    
-    # Sample source data rows based on activity labels
-    source_indices = np.empty(N_ROWS_PER_DAY, dtype=int)
-    for lab in labels_in_data:
-        mask = (activity_labels == lab)
-        count = int(mask.sum())
-        if count > 0:
-            source_indices[mask] = np.random.choice(label_to_idx[lab], size=count, replace=True)
-    
-    # Build output DataFrame
-    base = df.loc[source_indices].copy()
-    base[label_col] = activity_labels
-    
-    # Add noise to numeric columns
-    if NOISE_FACTOR and NOISE_FACTOR > 0:
-        for col in numeric_cols:
-            sigma = float(stds[col]) if pd.notna(stds[col]) else 0.0
-            if sigma > 0:
-                base[col] = base[col] + np.random.normal(0, NOISE_FACTOR * sigma, size=N_ROWS_PER_DAY)
-    
-    # Combine with metadata
-    out = pd.concat([
-        pd.DataFrame({
-            "PERSON_ID": person_id,
-            "DAY": day_num,
-            "TIMESTAMP": timestamps,
-            "TIME_OF_DAY": time_of_day
-        }),
-        base.reset_index(drop=True)
-    ], axis=1)
-    
-    # Remove subject column if present
-    if "subject" in out.columns:
-        out = out.drop(columns=["subject"])
-    
+
+    # Build output DataFrame with ONLY the columns we need
+    out = pd.DataFrame({
+        "PERSON_ID": person_id,
+        "DAY": day_num,
+        "TIMESTAMP": timestamps,
+        "TIME_OF_DAY": time_of_day,
+        "Activity": activity_labels
+    })
+
     return out
 
 
@@ -435,19 +387,27 @@ for person_id in range(1, N_PEOPLE + 1):
 print("\n" + "="*60)
 print("Saving output files...")
 
-# Combine all sensor data
-print("  [1/3] Concatenating dataframes...")
+# Create data directory for split files
+DATA_DIR = "sensor_data"
+os.makedirs(DATA_DIR, exist_ok=True)
+
+# Save sensor data split by person (to keep files manageable)
+print(f"  [1/3] Saving sensor data split by person to '{DATA_DIR}/'...")
+for i, person_df in enumerate(all_sensor_data, 1):
+    person_file = os.path.join(DATA_DIR, f"person_{i:02d}.csv")
+    person_df.to_csv(person_file, index=False)
+    file_size_mb = os.path.getsize(person_file) / (1024 * 1024)
+    print(f"        ✓ Saved person {i:2d}: {person_file} ({file_size_mb:.1f} MB)")
+
+# Combine all for statistics (not saved)
+print("  [2/3] Concatenating dataframes for statistics...")
 sensor_df = pd.concat(all_sensor_data, ignore_index=True)
 print(f"        Done. Total rows: {len(sensor_df):,}")
-
-print(f"  [2/3] Writing {OUTPUT_SENSOR_PATH}... (this may take a minute)")
-sensor_df.to_parquet(OUTPUT_SENSOR_PATH, index=False)
-print(f"        ✓ Saved: {OUTPUT_SENSOR_PATH}")
 
 # Save labels
 print(f"  [3/3] Writing {OUTPUT_LABELS_PATH}...")
 labels_df = pd.DataFrame(labels_data)
-labels_df.to_parquet(OUTPUT_LABELS_PATH, index=False)
+labels_df.to_csv(OUTPUT_LABELS_PATH, index=False)
 print(f"        ✓ Saved: {OUTPUT_LABELS_PATH} ({len(labels_df)} rows)")
 
 # ============================================================================
@@ -489,7 +449,7 @@ for persona in PERSONAS.keys():
     if len(persona_ids) == 0:
         continue
     persona_data = sensor_df[sensor_df["PERSON_ID"].isin(persona_ids)]
-    activity_dist = persona_data[activity_col].value_counts(normalize=True).round(3)
+    activity_dist = persona_data["Activity"].value_counts(normalize=True).round(3)
     print(f"\n  {persona.upper()}:")
     for act, pct in activity_dist.items():
         print(f"    {act:20s}: {pct:.1%}")
@@ -548,7 +508,7 @@ def generate_person_heatmap(person_id, person_df, persona, label, day_types):
                 continue
             
             # Get most common activity in this block
-            most_common = block_data[activity_col].mode()
+            most_common = block_data["Activity"].mode()
             if len(most_common) == 0:
                 continue
             activity = most_common.iloc[0]
